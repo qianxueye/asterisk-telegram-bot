@@ -46,11 +46,17 @@ def variable(name, source=sys.stdin, sink=sys.stdout):
 def wait_for_active_call(modem, source, sink):
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        status = json.loads(variable(f'QUECTEL_STATUS_EX({modem})', source, sink))
+        try:
+            status = json.loads(variable(f'QUECTEL_STATUS_EX({modem})', source, sink))
+        except ValueError:
+            status = None
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            break
         if (isinstance(status, dict) and status.get('name') == modem
                 and re.fullmatch(r'Active 1(?:Incoming SMS)?(?:Outgoing SMS)?', str(status.get('state', '')))):
             return True
-        agi('EXEC Wait 0.25', source, sink)
+        agi(f'EXEC Wait {min(250, remaining_ms) / 1000}', source, sink)
     return False
 
 
@@ -95,7 +101,7 @@ def handle_call(source=sys.stdin, sink=sys.stdout, policy=None):
         agi('SET AUTOHANGUP 60', source, sink)
         # AGI ANSWER can return before the modem finishes answering.
         if not wait_for_active_call(modem, source, sink):
-            agi('EXEC Log WARNING,Direct call DTMF skipped while waiting for one active modem call', source, sink)
+            agi('EXEC Log "WARNING,Direct call DTMF skipped while waiting for one active modem call"', source, sink)
             return 'ended'
         agi('EXEC SendDTMF ###,1500,100', source, sink)
         if (re.fullmatch(r'/[A-Za-z0-9_./-]{1,255}', pipe) and os.path.normpath(pipe) == pipe and

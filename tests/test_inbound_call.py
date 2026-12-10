@@ -318,7 +318,35 @@ class AgiTests(unittest.TestCase):
         with patch('inbound_call_agi.time.monotonic', side_effect=[0, 0, 5]):
             result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
         self.assertEqual(result, 'ended')
-        self.assertIn('EXEC Log WARNING,', commands)
+        self.assertIn('EXEC Log "WARNING,Direct call DTMF skipped while waiting for one active modem call"',
+                      commands.splitlines())
+        self.assertNotIn('SendDTMF', commands)
+        event.assert_not_called()
+
+    def test_incomplete_modem_replies_are_retried(self):
+        results = '200 result=0\n' * 3 + '200 result=0\n' * 2
+        results += '200 result=1 ({)\n200 result=0\n'
+        results += self.modem_status() + '200 result=0\n'
+        result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
+        self.assertEqual(result, 'sent')
+        self.assertEqual(commands.splitlines().count('EXEC Wait 0.25'), 2)
+        self.assertEqual(commands.splitlines().count('EXEC SendDTMF ###,1500,100'), 1)
+        event.assert_called_once()
+
+    def test_active_reply_after_deadline_does_not_send(self):
+        results = '200 result=0\n' * 3 + self.modem_status() + '200 result=0\n'
+        with patch('inbound_call_agi.time.monotonic', side_effect=[0, 4.9, 5.1]):
+            result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
+        self.assertEqual(result, 'ended')
+        self.assertNotIn('SendDTMF', commands)
+        event.assert_not_called()
+
+    def test_poll_wait_is_capped_to_remaining_time(self):
+        results = '200 result=0\n' * 3 + self.modem_status('Ring') + '200 result=0\n' * 2
+        with patch('inbound_call_agi.time.monotonic', side_effect=[0, 4.75, 4.875, 5]):
+            result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
+        self.assertEqual(result, 'ended')
+        self.assertIn('EXEC Wait 0.125', commands.splitlines())
         self.assertNotIn('SendDTMF', commands)
         event.assert_not_called()
 
