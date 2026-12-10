@@ -5,9 +5,13 @@ import os
 import re
 import signal
 import sys
+import time
 
 from inbound_call import InboundCallPolicy, normalize_caller, sim_identities
 from sms_ingress_agi import forward as forward_event
+
+
+MODEM_NAME = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
 
 
 class CallEnded(Exception):
@@ -29,13 +33,25 @@ def agi(command, source=sys.stdin, sink=sys.stdout):
 
 
 def variable(name, source=sys.stdin, sink=sys.stdout):
-    if name not in ('QUECTEL', 'CALLERID(num)', 'CHANNEL(state)', 'SMS_PIPE'):
+    if (name not in ('QUECTEL', 'CALLERID(num)', 'CHANNEL(state)', 'SMS_PIPE')
+            and not re.fullmatch(rf'QUECTEL_STATUS_EX\({MODEM_NAME}\)', name)):
         raise ValueError('variable name')
     response = agi('GET FULL VARIABLE ${' + name + '}', source, sink)
     match = re.fullmatch(r'200 result=1 \((.*)\)\n', response)
     if not match:
         raise ValueError('variable missing')
     return match.group(1)
+
+
+def wait_for_active_call(modem, source, sink):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        status = json.loads(variable(f'QUECTEL_STATUS_EX({modem})', source, sink))
+        if (isinstance(status, dict) and status.get('name') == modem
+                and re.fullmatch(r'Active 1(?:Incoming SMS)?(?:Outgoing SMS)?', str(status.get('state', '')))):
+            return True
+        agi('EXEC Wait 0.25', source, sink)
+    return False
 
 
 def handle_call(source=sys.stdin, sink=sys.stdout, policy=None):
@@ -52,7 +68,8 @@ def handle_call(source=sys.stdin, sink=sys.stdout, policy=None):
         return 'forward'
     policy = policy or InboundCallPolicy()
     try:
-        identities = sim_identities(json.loads(variable('QUECTEL', source, sink)))
+        modem_status = json.loads(variable('QUECTEL', source, sink))
+        identities = sim_identities(modem_status)
         if not identities:
             return 'forward'
         if variable('CHANNEL(state)', source, sink) == 'Up':
@@ -62,7 +79,8 @@ def handle_call(source=sys.stdin, sink=sys.stdout, policy=None):
         except ValueError:
             caller = ''
         item = policy.snapshot(identities, caller)
-        if item is None:
+        modem = modem_status.get('name')
+        if item is None or not isinstance(modem, str) or not re.fullmatch(MODEM_NAME, modem):
             return 'forward'
         try:
             pipe = variable('SMS_PIPE', source, sink)
@@ -75,6 +93,10 @@ def handle_call(source=sys.stdin, sink=sys.stdout, policy=None):
 
     try:
         agi('SET AUTOHANGUP 60', source, sink)
+        # AGI ANSWER can return before the modem finishes answering.
+        if not wait_for_active_call(modem, source, sink):
+            agi('EXEC Log WARNING,Direct call DTMF skipped while waiting for one active modem call', source, sink)
+            return 'ended'
         agi('EXEC SendDTMF ###,1500,100', source, sink)
         if (re.fullmatch(r'/[A-Za-z0-9_./-]{1,255}', pipe) and os.path.normpath(pipe) == pipe and
                 re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', call_id)):

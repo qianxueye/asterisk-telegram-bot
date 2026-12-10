@@ -227,7 +227,12 @@ class AgiTests(unittest.TestCase):
         self.policy = InboundCallPolicy(Path(self.temp.name) / 'state.json', clock=lambda: 1000)
         self.policy.update(SIM, 'mode', 'direct')
 
+    @staticmethod
+    def modem_status(state='Active 1', name='quectel0'):
+        return '200 result=1 (' + json.dumps({'name': name, 'state': state}) + ')\n'
+
     def run_call(self, metadata, caller, results='', policy=None, state='Ring', pipe_response='200 result=1 (/private/tmp/sms)\n'):
+        metadata = {'name': 'quectel0', **metadata}
         source = io.StringIO('agi_request: test\nagi_uniqueid: 123.456\n\n200 result=1 (' + json.dumps(metadata) + ')\n'
                              '200 result=1 (' + state + ')\n'
                              '200 result=1 (' + caller + ')\n' + pipe_response + results)
@@ -239,15 +244,15 @@ class AgiTests(unittest.TestCase):
     def test_forward_routes_do_not_answer(self):
         for metadata, caller in (({'name': 'quectel0'}, '0211234567'),
                                  ({'iccid': OTHER.split(':')[1]}, '0211234567'),
-                                 ({'iccid': SIM.split(':')[1]}, 'unknown')):
+                                 ({'name': 'quectel0', 'iccid': SIM.split(':')[1]}, 'unknown')):
             outcome, commands, _ = self.run_call(metadata, caller)
             self.assertEqual(outcome, 'forward')
             self.assertNotIn('ANSWER', commands)
         self.policy.path.write_text('{}')
-        outcome, commands, _ = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567')
+        outcome, commands, _ = self.run_call({'name': 'quectel0', 'iccid': SIM.split(':')[1]}, '0211234567')
         self.assertEqual(outcome, 'forward')
         self.assertNotIn('ANSWER', commands)
-        outcome, commands, _ = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', state='Up')
+        outcome, commands, _ = self.run_call({'name': 'quectel0', 'iccid': SIM.split(':')[1]}, '0211234567', state='Up')
         self.assertEqual(outcome, 'forward')
         self.assertNotIn('ANSWER', commands)
 
@@ -255,7 +260,7 @@ class AgiTests(unittest.TestCase):
         other_policy = InboundCallPolicy(Path(self.temp.name) / 'imsi.json', clock=lambda: 1000)
         other_policy.update(IMSI, 'mode', 'direct')
         metadata = {'iccid': SIM.split(':')[1], 'imsi': IMSI.split(':')[1]}
-        result, commands, _ = self.run_call(metadata, '0211234567', '200 result=0\n' * 4, policy=other_policy)
+        result, commands, _ = self.run_call(metadata, '0211234567', '200 result=0\n' * 3 + self.modem_status() + '200 result=0\n', policy=other_policy)
         self.assertEqual(result, 'sent')
         self.assertIn('ANSWER', commands)
         self.assertEqual(commands.count('EXEC SendDTMF ###,1500,100'), 1)
@@ -269,14 +274,14 @@ class AgiTests(unittest.TestCase):
                   'digest': 'b' * 64, 'length': 4, 'volume': 10, 'test_until': 0, 'number': PHONE}}}
         self.policy.path.write_text(json.dumps(legacy))
         os.chmod(self.policy.path, 0o640)
-        result, commands, _ = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567')
+        result, commands, _ = self.run_call({'name': 'quectel0', 'iccid': SIM.split(':')[1]}, '0211234567')
         self.assertEqual(result, 'forward')
         self.assertNotIn('ANSWER', commands)
         self.assertNotIn('SendDTMF', commands)
 
     def test_direct_sends_three_fixed_digits_with_spacing(self):
-        results = '200 result=0\n' * 4
-        outcome, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
+        results = '200 result=0\n' * 3 + self.modem_status() + '200 result=0\n'
+        outcome, commands, event = self.run_call({'name': 'quectel0', 'iccid': SIM.split(':')[1]}, '0211234567', results)
         self.assertEqual(outcome, 'sent')
         send_commands = [line for line in commands.splitlines() if line.startswith('EXEC SendDTMF ')]
         self.assertEqual(send_commands, ['EXEC SendDTMF ###,1500,100'])
@@ -295,27 +300,65 @@ class AgiTests(unittest.TestCase):
                           'sim_id': SIM, 'number': '', 'caller': '0211234567', 'status': 'accepted'})
         self.assertEqual(event.call_args.kwargs['timeout'], .2)
 
+    def test_direct_waits_for_this_modem_to_report_one_active_call(self):
+        results = '200 result=0\n' * 3
+        for state, name in (('Ring', 'quectel0'), ('Active 1', 'quectel1'),
+                            ('Active 1Held 1', 'quectel0'), ('Active 2', 'quectel0')):
+            results += self.modem_status(state, name) + '200 result=0\n'
+        results += self.modem_status('Active 1Incoming SMS') + '200 result=0\n'
+        result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
+        self.assertEqual(result, 'sent')
+        status = 'GET FULL VARIABLE ${QUECTEL_STATUS_EX(quectel0)}'
+        self.assertEqual(commands.splitlines()[-10:],
+                         [status, 'EXEC Wait 0.25'] * 4 + [status, 'EXEC SendDTMF ###,1500,100'])
+        event.assert_called_once()
+
+    def test_no_tones_or_notification_without_active_modem_call(self):
+        results = '200 result=0\n' * 3 + self.modem_status('Ring') + '200 result=0\n' * 2
+        with patch('inbound_call_agi.time.monotonic', side_effect=[0, 0, 5]):
+            result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
+        self.assertEqual(result, 'ended')
+        self.assertIn('EXEC Log WARNING,', commands)
+        self.assertNotIn('SendDTMF', commands)
+        event.assert_not_called()
+
+    def test_disconnect_during_modem_wait_stops_tones(self):
+        results = '200 result=0\n' * 3 + self.modem_status('Ring') + '200 result=-1\n'
+        result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567', results)
+        self.assertEqual(result, 'ended')
+        self.assertIn('EXEC Wait 0.25', commands)
+        self.assertNotIn('SendDTMF', commands)
+        event.assert_not_called()
+
+    def test_unsafe_modem_name_does_not_answer(self):
+        metadata = {'name': 'quectel0)\nEXEC Answer', 'iccid': SIM.split(':')[1]}
+        result, commands, event = self.run_call(metadata, '0211234567')
+        self.assertEqual(result, 'forward')
+        self.assertNotIn('ANSWER', commands)
+        self.assertNotIn('QUECTEL_STATUS_EX', commands)
+        event.assert_not_called()
+
     def test_notification_failure_and_missing_pipe_do_not_change_call(self):
-        metadata = {'iccid': SIM.split(':')[1]}
+        metadata = {'name': 'quectel0', 'iccid': SIM.split(':')[1]}
         for failure in (TimeoutError('no reader'), RuntimeError('transport failed')):
             with patch('inbound_call_agi.forward_event', side_effect=failure) as event:
                 source = io.StringIO('agi_request: test\nagi_uniqueid: 123.456\n\n'
                                      '200 result=1 (' + json.dumps(metadata) + ')\n'
                                      '200 result=1 (Ring)\n200 result=1 (0211234567)\n'
-                                     '200 result=1 (/private/tmp/sms)\n' + '200 result=0\n' * 4)
+                                     '200 result=1 (/private/tmp/sms)\n' + '200 result=0\n' * 3 + self.modem_status() + '200 result=0\n')
                 sink = io.StringIO()
                 self.assertEqual(handle_call(source, sink, policy=self.policy), 'sent')
                 event.assert_called_once()
                 self.assertEqual(sink.getvalue().count('EXEC SendDTMF ###,1500,100'), 1)
-        result, commands, event = self.run_call(metadata, '0211234567', '200 result=0\n' * 4,
+        result, commands, event = self.run_call(metadata, '0211234567', '200 result=0\n' * 3 + self.modem_status() + '200 result=0\n',
                                                  pipe_response='200 result=0\n')
         self.assertEqual(result, 'sent')
         self.assertEqual(commands.count('EXEC SendDTMF ###,1500,100'), 1)
         event.assert_not_called()
 
     def test_send_failure_never_emits_success_notification(self):
-        result, commands, event = self.run_call({'iccid': SIM.split(':')[1]}, '0211234567',
-                                                 '200 result=0\n' * 3 + '200 result=-1\n')
+        result, commands, event = self.run_call({'name': 'quectel0', 'iccid': SIM.split(':')[1]}, '0211234567',
+                                                 '200 result=0\n' * 3 + self.modem_status() + '200 result=-1\n')
         self.assertEqual(result, 'ended')
         self.assertEqual(commands.count('EXEC SendDTMF ###,1500,100'), 1)
         event.assert_not_called()
@@ -326,9 +369,9 @@ class AgiTests(unittest.TestCase):
         reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
         try:
             source = io.StringIO('agi_request: test\nagi_uniqueid: 123.456\n\n'
-                                 '200 result=1 (' + json.dumps({'iccid': SIM.split(':')[1]}) + ')\n'
+                                 '200 result=1 (' + json.dumps({'name': 'quectel0', 'iccid': SIM.split(':')[1]}) + ')\n'
                                  '200 result=1 (Ring)\n200 result=1 (0211234567)\n'
-                                 '200 result=1 (' + pipe + ')\n' + '200 result=0\n' * 4)
+                                 '200 result=1 (' + pipe + ')\n' + '200 result=0\n' * 3 + self.modem_status() + '200 result=0\n')
             sink = io.StringIO()
             self.assertEqual(handle_call(source, sink, policy=self.policy), 'sent')
             raw = os.read(reader, 4096)
@@ -352,10 +395,10 @@ class AgiTests(unittest.TestCase):
                         raise TimeoutError('SendDTMF response withheld')
                 return super().readline(*args)
         source = WaitingSource('agi_request: test\nagi_uniqueid: 123.456\n\n200 result=1 (' +
-                               json.dumps({'iccid': SIM.split(':')[1]}) + ')\n'
+                               json.dumps({'name': 'quectel0', 'iccid': SIM.split(':')[1]}) + ')\n'
                                '200 result=1 (Ring)\n200 result=1 (0211234567)\n'
                                '200 result=1 (/private/tmp/sms)\n' +
-                               '200 result=0\n' * 4)
+                               '200 result=0\n' * 3 + self.modem_status() + '200 result=0\n')
         result = []
         worker = threading.Thread(target=lambda: result.append(handle_call(source, sink, policy=self.policy)))
         worker.start()
@@ -371,7 +414,7 @@ class AgiTests(unittest.TestCase):
         self.assertEqual(sink.getvalue().count('EXEC SendDTMF ###,1500,100'), 1)
 
     def test_selection_answer_and_send_disconnect_failures(self):
-        metadata = {'iccid': SIM.split(':')[1]}
+        metadata = {'name': 'quectel0', 'iccid': SIM.split(':')[1]}
         result, commands, _ = self.run_call(metadata, '0211234567', '200 result=-1\n')
         self.assertEqual(result, 'forward')
         self.assertIn('SET VARIABLE INBOUND_CALL_SELECTED 1', commands)
@@ -383,7 +426,7 @@ class AgiTests(unittest.TestCase):
         result, commands, _ = self.run_call(metadata, '0211234567', '200 result=0\n' * 2 + '200 result=-1\n')
         self.assertEqual(result, 'ended')
         self.assertNotIn('SendDTMF', commands)
-        result, commands, _ = self.run_call(metadata, '0211234567', '200 result=0\n' * 3 + '200 result=-1\n')
+        result, commands, _ = self.run_call(metadata, '0211234567', '200 result=0\n' * 3 + self.modem_status() + '200 result=-1\n')
         self.assertEqual(result, 'ended')
         self.assertEqual(commands.count('EXEC SendDTMF ###,1500,100'), 1)
 
